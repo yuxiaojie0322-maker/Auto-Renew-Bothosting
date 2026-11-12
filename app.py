@@ -559,12 +559,12 @@ def ensure_email_form(sb):
         ]:
             if sb.is_element_visible(sel):
                 sb.click(sel)
-                sb.sleep(3)
                 break
+        sb.sleep(8)
     except Exception:
         pass
     try:
-        sb.wait_for_element_visible('input[type="email"]', timeout=12)
+        sb.wait_for_element_visible('input[type="email"]', timeout=15)
     except Exception:
         pass
 
