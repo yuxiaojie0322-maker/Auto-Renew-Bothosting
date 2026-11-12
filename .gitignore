@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.png
+.vscode/
+sing-box
+sing-box-config.json
+sing-box.log
