@@ -1,9 +1,11 @@
 name: Auto Renew Bot-hosting
 
 on:
-  schedule:
-    - cron: '30 1 * * *' # 每天UTC 1:30 (北京时间 09:30), 自行根据服务到期时间调整
+  # 保留网页端手动触发 & 支持 workflow_dispatch 接口的外部触发
   workflow_dispatch:
+  # 支持外部 Webhook / API 发送 repository_dispatch 事件触发
+  repository_dispatch:
+    types: [renew-bot]
 
 jobs:
   Renew-bot:
@@ -53,7 +55,7 @@ jobs:
         run: |
           xvfb-run --auto-servernum python3 app.py
 
-# 截图上传已停用以避免泄露敏感信息
+      # 截图上传已停用以避免泄露敏感信息
 
       - name: 🧽 清理进程和临时文件
         if: always()
