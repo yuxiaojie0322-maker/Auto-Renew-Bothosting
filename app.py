@@ -272,26 +272,43 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb) -> bool:
-    if _click_turnstile(sb):
+def click_turnstile(sb, attempt: int = 1) -> bool:
+    # 偶数次尝试优先使用 SeleniumBase CDP 点击，避免单一点击方式坐标偏移导致死循环
+    if attempt % 2 == 1 and _click_turnstile(sb):
         return True
     coords = js(sb, TS_COORDS_JS)
     if coords:
         try:
             if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
+                print(f"🖱️ CDP 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
                 sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
                 return True
         except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
+            print(f"⚠️ CDP 坐标点击失败: {e}")
+        try:
+            if hasattr(sb, "uc_gui_click_x_y"):
+                print(f"🖱️ UC GUI 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
+                sb.uc_gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                return True
+        except Exception as e:
+            print(f"⚠️ UC GUI 坐标点击失败: {e}")
     try:
         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用 cdp 点击 ...")
+            print("🖱️ 兜底调用 cdp.click_captcha ...")
             sb.cdp.click_captcha()
             return True
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
     except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
+        print(f"⚠️ cdp.click_captcha 出错: {e}")
+    try:
+        if hasattr(sb, "uc_gui_click_captcha"):
+            print("🖱️ 兜底调用 uc_gui_click_captcha ...")
+            sb.uc_gui_click_captcha()
+            return True
+        print("⚠️ 当前 SeleniumBase 版本无 click_captcha")
+    except Exception as e:
+        print(f"⚠️ uc_gui_click_captcha 出错: {e}")
+    if attempt % 2 == 0:
+        return _click_turnstile(sb)
     return False
 
 def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
@@ -308,7 +325,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
         if time.time() >= next_click:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
+            click_turnstile(sb, attempt=clicks)
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
@@ -548,9 +565,9 @@ def do_discord_login(sb) -> bool:
 
 # ---------- 账号密码登录 (推荐方式) ----------
 def ensure_email_form(sb):
-    """确保登录页邮箱与密码输入框已展开"""
+    """确保登录页邮箱与密码输入框已展开（需先点击 Continue with email 切换到密码表单）"""
     try:
-        if sb.is_element_visible('input[type="email"]'):
+        if sb.is_element_visible('input[type="password"]'):
             return
         for sel in [
             'button:contains("Continue with email")',
@@ -559,12 +576,13 @@ def ensure_email_form(sb):
         ]:
             if sb.is_element_visible(sel):
                 sb.click(sel)
+                print(f"🖱️ 点击展开邮箱密码表单 ({sel})")
                 break
-        sb.sleep(8)
+        sb.sleep(5)
     except Exception:
         pass
     try:
-        sb.wait_for_element_visible('input[type="email"]', timeout=15)
+        sb.wait_for_element_visible('input[type="password"]', timeout=15)
     except Exception:
         pass
 
@@ -576,8 +594,8 @@ def do_password_login(sb) -> bool:
         sb.sleep(3)
 
         ensure_email_form(sb)
-        if not sb.is_element_visible('input[type="email"]'):
-            print("⚠️ 未找到邮箱输入框，重新加载登录页...")
+        if not sb.is_element_visible('input[type="password"]'):
+            print("⚠️ 未找到密码输入框，重新加载登录页...")
             sb.open(f"{BASE_URL}/login")
             sb.wait_for_ready_state_complete()
             sb.sleep(3)
@@ -832,12 +850,23 @@ def main():
                 turnstile_passed = handle_turnstile(sb)
                 if not turnstile_passed:
                     print("❌ Turnstile 验证失败，尝试兜底点击...")
-                    try:
-                        sb.cdp.click_captcha()
-                        sb.sleep(4)
-                        turnstile_passed = bool(turnstile_token(sb))
-                    except Exception as e:
-                        print(f"⚠️ 兜底点击失败: {e}")
+                    for fallback_name in ("uc_gui_click_captcha",):
+                        if hasattr(sb, fallback_name):
+                            try:
+                                getattr(sb, fallback_name)()
+                                sb.sleep(4)
+                                turnstile_passed = bool(turnstile_token(sb))
+                                if turnstile_passed:
+                                    break
+                            except Exception as e:
+                                print(f"⚠️ {fallback_name} 兜底点击失败: {e}")
+                    if not turnstile_passed:
+                        try:
+                            sb.cdp.click_captcha()
+                            sb.sleep(4)
+                            turnstile_passed = bool(turnstile_token(sb))
+                        except Exception as e:
+                            print(f"⚠️ cdp.click_captcha 兜底点击失败: {e}")
                     if not turnstile_passed:
                         sb.save_screenshot("turnstile_modal_failed.png")
             else:
@@ -881,7 +910,10 @@ def main():
                     sb.save_screenshot("modal_button_failed.png")
 
             print("⏳ 等待新的过期时间...")
-            sb.sleep(6)
+            sb.sleep(5)
+            sb.refresh()
+            sb.wait_for_ready_state_complete()
+            sb.sleep(3)
 
             # 提取更新后的到期日期与倒计时
             try:
