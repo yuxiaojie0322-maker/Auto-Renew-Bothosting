@@ -667,6 +667,115 @@ def do_password_login(sb) -> bool:
         sb.save_screenshot("login_exception.png")
         return False
 
+# ---------- 续期接口抓包与确认按钮控制 ----------
+# Bot-Hosting 新版续期是前端 POST /api/billing/renew-free {turnstileToken}
+# 失败原因只出现在响应体里（如 code=RENEW_AUTOMATED / 冷却中），页面不会显示在日志中。
+FETCH_HOOK_JS = """
+if (window.__renewNetInstalled) return 'installed';
+window.__renewNetInstalled = true;
+window.__renewNet = [];
+var _f = window.fetch;
+window.fetch = function (input, init) {
+    var url = (typeof input === 'string') ? input : ((input && input.url) || '');
+    var p = _f.apply(this, arguments);
+    try {
+        if (url.indexOf('/api/billing/renew-free') !== -1) {
+            p.then(function (r) {
+                r.clone().text().then(function (t) {
+                    window.__renewNet.push({url: url, status: r.status, body: (t || '').slice(0, 800)});
+                }).catch(function () {
+                    window.__renewNet.push({url: url, status: r.status, body: '<unreadable>'});
+                });
+            }).catch(function (e) {
+                window.__renewNet.push({url: url, status: 0, body: 'fetch-error: ' + e});
+            });
+        }
+    } catch (e) {}
+    return p;
+};
+return 'ok';
+"""
+
+DIALOG_BTN_JS = """
+var d = document.querySelector('div[role="dialog"]');
+if (!d) return '';
+var bs = d.querySelectorAll('button');
+for (var i = 0; i < bs.length; i++) {
+    var cls = (typeof bs[i].className === 'string') ? bs[i].className : '';
+    if (cls.indexOf('btn-primary') !== -1) {
+        var r = bs[i].getBoundingClientRect();
+        if (r.width < 10 || r.height < 5) return '';
+        return JSON.stringify({disabled: !!bs[i].disabled, text: (bs[i].innerText || '').trim()});
+    }
+}
+return '';
+"""
+
+DIALOG_ERR_JS = """
+var d = document.querySelector('div[role="dialog"]');
+if (!d) return '';
+var e = d.querySelector('[role="alert"], .bd-note.err');
+return e ? (e.innerText || '').trim() : '';
+"""
+
+def _install_fetch_hook(sb):
+    try:
+        js(sb, FETCH_HOOK_JS, "")
+    except Exception as e:
+        print(f"⚠️ 安装接口抓包钩子失败: {e}")
+
+def _read_renew_net(sb):
+    raw = js(sb, "var a = window.__renewNet || []; return a.length ? JSON.stringify(a[a.length - 1]) : '';", "")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def _wait_renew_response(sb, timeout=30):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rec = _read_renew_net(sb)
+        if rec:
+            return rec
+        time.sleep(1)
+    return None
+
+def _read_dialog_error(sb):
+    try:
+        return (js(sb, DIALOG_ERR_JS, "") or "").strip()
+    except Exception:
+        return ""
+
+def _wait_confirm_enabled_and_click(sb, timeout=30) -> bool:
+    """Turnstile 通过后按钮才从 disabled 解除；必须等它真的可点，否则点了也发不出请求。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        raw = js(sb, DIALOG_BTN_JS, "")
+        info = None
+        if raw:
+            try:
+                info = json.loads(raw)
+            except Exception:
+                info = None
+        if info:
+            if info.get("disabled"):
+                print(f"⏳ 续期按钮仍禁用，等待 Turnstile 回调... ('{info.get('text', '')}')")
+            else:
+                print(f"🖱️ 点击续期确认按钮: '{info.get('text', '')}'")
+                try:
+                    sb.click('div[role="dialog"] button.btn-primary', timeout=5)
+                    return True
+                except Exception as e:
+                    print(f"⚠️ 常规点击失败，改用 JS 触发: {e}")
+                    ok = js(sb, "var d=document.querySelector('div[role=\"dialog\"]');"
+                                "var b=d&&d.querySelector('button.btn-primary');"
+                                "if(b){b.click();return true;}return false;", False)
+                    return bool(ok)
+        time.sleep(1.5)
+    return False
+
 # ---------- 主流程 ----------
 def main():
     print("#" * 28)
@@ -765,7 +874,7 @@ def main():
             error_msg = f"{_LOGIN_METHOD} 登录失败"
             print(f"❌ 所有尝试的登录方式均失败: {error_msg}")
             send_telegram_message(format_notification("❌ 登录失败", error=error_msg))
-            return
+            return 1
 
         # 尝试提取用户展示名称 (工作区或用户名)
         try:
@@ -832,111 +941,143 @@ def main():
                 pass
 
         # 点击外部续期按钮，处理弹窗与验证
+        exit_code = 0
         if outer_renew_selector:
-            print("🔄 点击外部续期按钮，等待验证窗口...")
-            try:
-                sb.sleep(2)
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框及 Turnstile 加载
-            except Exception as e:
-                print(f"❌ 点击外部按钮失败: {e}")
-                sb.save_screenshot("click_renew_error.png")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+            renew_resp = None
+            last_error = ""
+            cooldown_hit = False
+            for attempt in range(1, 4):
+                print(f"🔄 [第 {attempt}/3 轮] 打开续期弹窗并处理验证...")
+                try:
+                    if attempt > 1:
+                        sb.refresh()
+                        sb.wait_for_ready_state_complete()
+                        sb.sleep(3)
+                        if not sb.is_element_visible(outer_renew_selector):
+                            for sel in possible_selectors:
+                                try:
+                                    if sb.is_element_visible(sel):
+                                        txt = sb.get_text(sel)
+                                        if "Renew" in txt and "in" not in txt.lower():
+                                            outer_renew_selector = sel
+                                            break
+                                except Exception:
+                                    pass
+                        if not sb.is_element_visible(outer_renew_selector):
+                            last_error = "刷新后找不到续期按钮"
+                            break
+                    sb.sleep(2)
+                    sb.click(outer_renew_selector)
+                    sb.sleep(10)  # 等待模态框及 Turnstile 加载
+                except Exception as e:
+                    last_error = f"点击续期按钮失败: {e}"
+                    print(f"❌ {last_error}")
+                    continue
 
-            # 处理弹窗中的 Turnstile
-            turnstile_passed = True
-            if wait_turnstile_present(sb):
-                turnstile_passed = handle_turnstile(sb)
-                if not turnstile_passed:
-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
-                    for fallback_name in ("uc_gui_click_captcha",):
-                        if hasattr(sb, fallback_name):
+                # 处理弹窗中的 Turnstile
+                turnstile_passed = True
+                if wait_turnstile_present(sb, timeout=20):
+                    turnstile_passed = handle_turnstile(sb)
+                    if not turnstile_passed:
+                        print("❌ Turnstile 验证失败，尝试兜底点击...")
+                        for fallback_name in ("uc_gui_click_captcha",):
+                            if hasattr(sb, fallback_name):
+                                try:
+                                    getattr(sb, fallback_name)()
+                                    sb.sleep(4)
+                                    turnstile_passed = bool(turnstile_token(sb))
+                                    if turnstile_passed:
+                                        break
+                                except Exception as e:
+                                    print(f"⚠️ {fallback_name} 兜底点击失败: {e}")
+                        if not turnstile_passed:
                             try:
-                                getattr(sb, fallback_name)()
+                                sb.cdp.click_captcha()
                                 sb.sleep(4)
                                 turnstile_passed = bool(turnstile_token(sb))
-                                if turnstile_passed:
-                                    break
                             except Exception as e:
-                                print(f"⚠️ {fallback_name} 兜底点击失败: {e}")
-                    if not turnstile_passed:
-                        try:
-                            sb.cdp.click_captcha()
-                            sb.sleep(4)
-                            turnstile_passed = bool(turnstile_token(sb))
-                        except Exception as e:
-                            print(f"⚠️ cdp.click_captcha 兜底点击失败: {e}")
-                    if not turnstile_passed:
-                        sb.save_screenshot("turnstile_modal_failed.png")
-            else:
-                print("ℹ️ 弹窗内未检测到 Turnstile")
+                                print(f"⚠️ cdp.click_captcha 兜底点击失败: {e}")
+                else:
+                    print("ℹ️ 弹窗内未检测到 Turnstile")
 
-            if not turnstile_passed:
-                print("❌ Turnstile 验证最终未通过，脚本退出")
-                sb.save_screenshot("turnstile_failed.png")
-                send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                if not turnstile_passed:
+                    last_error = "Turnstile 验证未通过"
+                    print(f"❌ {last_error}（第 {attempt} 轮）")
+                    sb.save_screenshot(f"turnstile_failed_{attempt}.png")
+                    continue
 
-            # 点击弹窗内的确认续期按钮
-            print("⏳ 等待确认续期按钮可用并点击...")
-            time.sleep(5) 
+                # 先装接口抓包钩子，再点确认按钮：续期失败的真实原因只在响应体里
+                _install_fetch_hook(sb)
+                print("⏳ 等待确认按钮解除禁用并点击...")
+                if not _wait_confirm_enabled_and_click(sb, timeout=30):
+                    last_error = "续期确认按钮始终处于禁用状态（Turnstile 可能未真正通过）"
+                    print(f"❌ {last_error}")
+                    sb.save_screenshot(f"modal_button_failed_{attempt}.png")
+                    continue
 
-            modal_button_clicked = False
-            modal_selectors = [
-                'div[role="dialog"] button.btn-primary',
-                'div[role="dialog"] button:contains("Renew")',
-                'div[role="dialog"] button[type="submit"]',
-                '.modal button.btn-primary',
-                'button.btn-primary:contains("Renew")',
-            ]
-            for m_sel in modal_selectors:
+                resp = _wait_renew_response(sb, timeout=30)
+                dialog_err = _read_dialog_error(sb)
+                if resp is None:
+                    last_error = dialog_err or "未捕获到 /api/billing/renew-free 响应（按钮可能未真正提交）"
+                    print(f"⚠️ {last_error}")
+                    try:
+                        dlg_txt = js(sb, "var d=document.querySelector('div[role=\"dialog\"]');"
+                                         "return d ? (d.innerText || '').slice(0, 600) : '(no dialog)';", "")
+                        print(f"🧾 弹窗内容: {dlg_txt}")
+                    except Exception:
+                        pass
+                    continue
+
+                status = resp.get("status")
+                body = str(resp.get("body") or "")
+                print(f"📡 POST /api/billing/renew-free -> HTTP {status} | {body[:400]}")
+                if status == 200:
+                    renew_resp = resp
+                    break
+
+                last_error = dialog_err or f"HTTP {status}: {body[:200]}"
+                print(f"❌ 服务端拒绝续期: {last_error}")
+                if "Already renewed recently" in (body + " " + dialog_err) or "cooldown" in (body + " " + dialog_err).lower():
+                    cooldown_hit = True
+                    last_error = "服务端提示仍在冷却期（Already renewed recently），本轮无需续期"
+                    print(f"⏳ {last_error}")
+                    break
+                if "RENEW_AUTOMATED" in body:
+                    last_error = "被判定为自动化续期 (RENEW_AUTOMATED)：出口 IP / 浏览器指纹被风控，需换干净节点"
+                    print("🛑 命中 RENEW_AUTOMATED，停止重试")
+                    break
+
+            if renew_resp:
+                print("⏳ 等待页面刷新并核对新的到期时间...")
+                sb.sleep(4)
                 try:
-                    if sb.is_element_visible(m_sel):
-                        sb.click(m_sel, timeout=5)
-                        modal_button_clicked = True
-                        print(f"✅ 已点击弹窗续期按钮: {m_sel}")
-                        break
+                    sb.refresh()
+                    sb.wait_for_ready_state_complete()
                 except Exception:
                     pass
+                sb.sleep(4)
 
-            if not modal_button_clicked:
                 try:
-                    sb.click('div[role="dialog"] button.btn-primary', timeout=8)
-                    modal_button_clicked = True
-                    print("✅ 已点击续期按钮")
-                except Exception as e:
-                    print(f"❌ 弹窗续期按钮点击失败: {e}")
-                    sb.save_screenshot("modal_button_failed.png")
+                    new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
+                except Exception:
+                    new_page_text = sb.get_page_source()
 
-            print("⏳ 等待新的过期时间...")
-            sb.sleep(5)
-            sb.refresh()
-            sb.wait_for_ready_state_complete()
-            sb.sleep(3)
-
-            # 提取更新后的到期日期与倒计时
-            try:
-                new_page_text = sb.get_page_text() + "\n" + sb.get_page_source()
-            except Exception:
-                new_page_text = sb.get_page_source()
-
-            new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
-            new_match = re.search(r"(?:Renewal cooldown|Renew in)\s*[:\-]?\s*(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
-            if new_match:
-                new_countdown = new_match.group(1)
-                print(f"✅ 续期成功！新的倒计时: {new_countdown}")
-                if new_expiry:
-                    print(f"📅 新的到期日期: {new_expiry}")
-                send_telegram_message(
-                    format_notification(
-                        "✅ 续期成功",
-                        extra=f"⏱️ 可续期时间: {format_countdown(new_countdown)}后",
-                        expiry_date=new_expiry or "（未获取到）"
+                new_expiry = get_expiry_from_dom(sb) or extract_expiry_date(new_page_text)
+                new_match = re.search(r"(?:Renewal cooldown|Renew in)\s*[:\-]?\s*(\d{1,2}:\d{2}:\d{2})", new_page_text, re.I)
+                api_body = str(renew_resp.get("body") or "")[:300]
+                if new_match:
+                    new_countdown = new_match.group(1)
+                    print(f"✅ 续期成功！新的倒计时: {new_countdown}")
+                    if new_expiry:
+                        print(f"📅 新的到期日期: {new_expiry}")
+                    send_telegram_message(
+                        format_notification(
+                            "✅ 续期成功",
+                            extra=f"⏱️ 下次可续期: {format_countdown(new_countdown)}后",
+                            expiry_date=new_expiry or "（未获取到）"
+                        )
                     )
-                )
-            else:
-                if new_expiry and new_expiry != current_expiry:
+                elif new_expiry and new_expiry != current_expiry:
                     print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
                     send_telegram_message(
                         format_notification(
@@ -946,12 +1087,33 @@ def main():
                         )
                     )
                 else:
-                    print("⚠️ 续期结果未知，到期日期未变化，请手动检查")
-                    sb.save_screenshot("renew_unknown.png")
+                    print(f"✅ 接口返回 200，但页面到期日期未变化（{api_body}）")
                     send_telegram_message(
                         format_notification(
-                            "⚠️ 续期可能未成功",
-                            extra="请登录后台检查",
+                            "✅ 续期成功",
+                            extra=f"接口已确认续期，页面日期未刷新: {api_body}",
+                            expiry_date=new_expiry or current_expiry or "（未获取到）"
+                        )
+                    )
+            else:
+                if cooldown_hit:
+                    print(f"⏳ {last_error}")
+                    send_telegram_message(
+                        format_notification(
+                            "⏳ 未到续期时间",
+                            extra=last_error,
+                            expiry_date=current_expiry or "（未获取到）"
+                        )
+                    )
+                else:
+                    exit_code = 1
+                    print(f"❌ 续期失败: {last_error}")
+                    sb.save_screenshot("renew_failed.png")
+                    send_telegram_message(
+                        format_notification(
+                            "❌ 续期失败",
+                            extra="接口与页面均未确认续期",
+                            error=last_error or "未知错误",
                             expiry_date=current_expiry or "（未获取到）"
                         )
                     )
@@ -968,6 +1130,7 @@ def main():
                     )
                 )
             else:
+                exit_code = 1
                 print("ℹ️ 未找到续期按钮或倒计时，状态未知")
                 send_telegram_message(
                     format_notification(
@@ -976,7 +1139,6 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
-
         # 检查 SESSION_TOKEN 是否需要更新到 GitHub Secrets
         if SESSION_TOKEN or _LOGIN_METHOD in ("Discord Token", "PASSWORD"):
             new_token, token_expiry = get_cookie_info(sb, "session_token")
@@ -992,6 +1154,7 @@ def main():
                     print("ℹ️ 未设置 GH_TOKEN，跳过自动更新 Secret")
 
         print("🏁 脚本执行完毕")
+        return exit_code
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

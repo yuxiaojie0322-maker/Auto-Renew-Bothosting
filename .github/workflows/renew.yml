@@ -71,11 +71,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 只保留最近 20 次运行，失败记录留够排查用
           runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
           count=0
           for run_id in $runs; do
             count=$((count + 1))
-            if [ $count -gt 1 ]; then
+            if [ $count -gt 20 ]; then
               echo "删除运行记录: $run_id"
               gh run delete $run_id || true
             fi
