@@ -31,7 +31,6 @@ jobs:
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
-        continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
@@ -41,6 +40,15 @@ jobs:
             echo "未设置 NODE_LINK，跳过代理启动"
             echo "IS_PROXY=false" >> $GITHUB_ENV
           fi
+
+      - name: 🔎 确认代理已生效（失败即中止，禁止直连机房 IP）
+        run: |
+          if [ "${IS_PROXY:-false}" != "true" ]; then
+            echo "::error::代理未就绪 (IS_PROXY=${IS_PROXY:-unset})，中止续期"
+            exit 1
+          fi
+          curl -s -m 25 --socks5-hostname 127.0.0.1:1080 https://ipwho.is/ \
+            | jq -r '"✅ 代理出口: \(.ip) \(.country_code) \(.city) \(.connection.isp)"'
 
       - name: 🚀 运行续期脚本
         env:
